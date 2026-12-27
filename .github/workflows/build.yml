@@ -1,48 +1,145 @@
-
-name: Build Minecraft Client
+name: Build Visual Client JAR
 
 on:
-  workflow_dispatch:
   push:
-    branches: [ main ]
-
-permissions:
-  contents: read
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 21
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
           java-version: '21'
+          distribution: 'temurin'
+          cache: 'gradle'
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.12'
 
-      - name: Build project
-        run: chmod +x gradlew && ./gradlew build --no-daemon
-
-      - name: Collect source ZIP
+      - name: Locate and prepare Gradle project root
+        id: locate
         run: |
-          mkdir -p output
-          zip -r output/CoolClient-Source.zip . \
-            -x ".git/*" \
-            -x ".gradle/*" \
-            -x "build/*" \
-            -x "output/*"
+          set -euo pipefail
+          rm -rf build-work
+          mkdir -p build-work
 
-      - name: Upload build artifacts
+          copy_tree_excluding_work() {
+            local src="$1"
+            local dst="$2"
+            find "$src" -mindepth 1 -maxdepth 1 \
+              ! -name '.git' \
+              ! -name '.github' \
+              ! -name 'build-work' \
+              -exec cp -a {} "$dst/" \;
+          }
+
+          if [ -f "build.gradle" ] || [ -f "build.gradle.kts" ]; then
+            copy_tree_excluding_work "." "build-work"
+          else
+            # Check if any zip archive in repo or mod-source contains the project
+            EXTRACTED=0
+            for z in mod-source.zip source.zip visualclient.zip; do
+              if [ -f "$z" ]; then
+                unzip -qo "$z" -d build-work
+                EXTRACTED=1
+                break
+              fi
+            done
+            if [ "$EXTRACTED" -eq 0 ]; then
+              for z in *.zip; do
+                if [ -f "$z" ] && unzip -l "$z" 2>/dev/null | grep -qE '(^|/)build\.gradle(\.kts)?$'; then
+                  unzip -qo "$z" -d build-work
+                  EXTRACTED=1
+                  break
+                fi
+              done
+            fi
+            if [ "$EXTRACTED" -eq 0 ] && [ -d "mod-source" ]; then
+              copy_tree_excluding_work "mod-source" "build-work"
+            fi
+            if [ ! -f "build-work/build.gradle" ] && [ ! -f "build-work/build.gradle.kts" ]; then
+              copy_tree_excluding_work "." "build-work"
+            fi
+          fi
+
+          # Unwrap single nested directory if build.gradle is one level deeper inside build-work
+          if [ ! -f "build-work/build.gradle" ] && [ ! -f "build-work/build.gradle.kts" ]; then
+            FOUND_GRADLE=$(find build-work -maxdepth 4 \( -name "build.gradle" -o -name "build.gradle.kts" \) \
+              ! -path "*/build/*" ! -path "*/.gradle/*" | head -n 1 || true)
+            if [ -n "$FOUND_GRADLE" ]; then
+              SUB_ROOT=$(dirname "$FOUND_GRADLE")
+              if [ "$SUB_ROOT" != "build-work" ]; then
+                TMP_STAGE=$(mktemp -d)
+                cp -a "$SUB_ROOT/." "$TMP_STAGE/"
+                rm -rf build-work
+                mkdir -p build-work
+                cp -a "$TMP_STAGE/." "build-work/"
+                rm -rf "$TMP_STAGE"
+              fi
+            fi
+          fi
+
+          if [ ! -f "build-work/build.gradle" ] && [ ! -f "build-work/build.gradle.kts" ]; then
+            echo "ERROR: Could not locate build.gradle in repository or archives."
+            ls -la
+            ls -la build-work || true
+            exit 1
+          fi
+
+          # Ensure org.gradle.jvmargs has sensible memory for Fabric Loom on runners
+          mkdir -p "$HOME/.gradle"
+          if [ ! -f "$HOME/.gradle/gradle.properties" ]; then
+            cat > "$HOME/.gradle/gradle.properties" <<'EOF'
+org.gradle.daemon=false
+org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
+EOF
+          fi
+
+          echo "Gradle root ready at: build-work"
+          ls -la build-work
+
+      - name: Build Mod JAR
+        id: compile
+        run: |
+          set -euo pipefail
+          cd build-work
+          if [ -x "./gradlew" ]; then
+            ./gradlew build --no-daemon --stacktrace
+          elif [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew build --no-daemon --stacktrace
+          else
+            gradle build --no-daemon --stacktrace
+          fi
+
+      - name: Collect built JARs
+        id: collect
+        run: |
+          set -euo pipefail
+          rm -rf dist-jars
+          mkdir -p dist-jars
+          # Copy primary built jars (exclude -dev / -sources / -javadoc unless only jars exist)
+          find build-work -path "*/build/libs/*.jar" \
+            ! -name "*-sources.jar" \
+            ! -name "*-javadoc.jar" \
+            -exec cp -v {} dist-jars/ \;
+          ls -la dist-jars/
+          test -n "$(ls -A dist-jars/)"
+
+      - name: Upload Compiled JAR
         uses: actions/upload-artifact@v4
         with:
-          name: CoolClient-Build
-          path: |
-            output/CoolClient-Source.zip
-            build/libs/*.jar
-            
+          name: VisualClient-1.21.4
+          path: dist-jars/*.jar
+          if-no-files-found: error
